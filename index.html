@@ -5637,5 +5637,222 @@ if (typeof renderRiesgosCarga === 'function') {
 if (typeof DATA !== 'undefined' && DATA && typeof renderCurrentPage === 'function') renderCurrentPage();
 </script>
 
+<!-- ═══════════════════════════════════════════════════════════════
+     PARCHE TABLERO SOOFT 2026 — v3.3 (29/12/2026) · Guardar todo
+     No requiere cambios en el Apps Script: envía los KPIs de a uno.
+       1. Botón "Guardar todo": guarda juntos los KPIs modificados
+       2. Lo escrito y no guardado ya no se pierde al guardar otro KPI,
+          sincronizar, cambiar de trimestre o de pantalla
+       3. Aviso al cerrar la página o la sesión con cambios sin guardar
+     Va al final del archivo, justo antes de </body>.
+════════════════════════════════════════════════════════════════ -->
+<style>
+#page-carga.active{padding-bottom:84px}
+.gt-bar{position:fixed;right:84px;bottom:calc(18px + env(safe-area-inset-bottom,0px));z-index:90;display:flex;align-items:center;gap:14px;max-width:min(620px,calc(100vw - 108px));padding:10px 12px 10px 18px;border-radius:12px;background:var(--surface);border:1px solid var(--border2);box-shadow:0 8px 28px rgba(0,0,0,.18)}
+.gt-bar[hidden]{display:none!important}
+.gt-txt{flex:1;min-width:0;font-size:12px;line-height:1.4;color:var(--text2)}
+.gt-txt.err{color:var(--rojo)}
+.gt-txt.ok{color:var(--verde)}
+.gt-bar .btn-save{margin:0;flex-shrink:0;white-space:nowrap}
+.gt-chip{display:none;font-size:10px;font-weight:600;padding:2px 8px;border-radius:20px;white-space:nowrap;background:var(--amarillo-bg);border:1px solid var(--amarillo-border);color:var(--amarillo)}
+.kpi-carga-card.gt-sucio .gt-chip{display:inline-block}
+.kpi-carga-card.gt-sucio{border-color:var(--amarillo-border)}
+.kpi-carga-card.gt-error{border-color:var(--rojo)}
+@media(max-width:768px){.kpi-carga-card.gt-sucio .kpi-carga-header .badge{display:none}.gt-bar{left:12px;right:76px;bottom:calc(12px + env(safe-area-inset-bottom,0px));max-width:none}}
+</style>
+<script>
+(function () {
+  // campo → prefijo del id en pantalla
+  const CAMPOS = { actual: 'actual-', evidencia: 'evidencia-', comentarios: 'comentarios-', motivo: 'motivo-',
+    acciones: 'acciones-', responsable: 'plan-resp-', fecha: 'plan-fecha-' };
+  const PLAN = ['motivo', 'acciones', 'responsable', 'fecha'];
+  const BASE = {};        // clave → lo que hay guardado en la planilla (según el último dibujo)
+  const BORR = {};        // clave → { campo: valor escrito y no guardado }
+  const ERR = {};         // clave → último error al guardar
+  let guardando = false, avance = '', resumen = null;
+
+  const $ = id => document.getElementById(id);
+  const pref = () => (SESSION ? SESSION.usuario : '') + '¦';
+  const id_ = key => pref() + key;                       // borradores por usuario
+  const sucios = () => Object.keys(BORR).filter(k => k.indexOf(pref()) === 0).map(k => k.slice(pref().length));
+  const elem = (key, c) => $(CAMPOS[c] + key);
+  const plural = n => n + ' KPI' + (n === 1 ? '' : 's');
+
+  // ─── Barra ───
+  const bar = document.createElement('div');
+  bar.className = 'gt-bar'; bar.id = 'gt-bar'; bar.hidden = true;
+  bar.innerHTML = '<div class="gt-txt" id="gt-txt" role="status"></div><button type="button" class="btn-save" id="gt-btn">Guardar todo</button>';
+  $('page-carga').appendChild(bar);
+  $('gt-btn').addEventListener('click', () => guardarTodo());
+
+  function pintarBarra() {
+    const n = sucios().length;
+    bar.hidden = !(SESSION && document.querySelector('#carga-grid .kpi-carga-card')) && !n;
+    const btn = $('gt-btn'), txt = $('gt-txt');
+    btn.disabled = guardando || !n;
+    btn.textContent = guardando ? 'Guardando...' : n ? `Guardar todo (${n})` : 'Guardar todo';
+    const q = $('carga-q-filter').value;
+    const otros = sucios().filter(k => k.split('|')[0] !== q);
+    if (guardando) { txt.textContent = avance; txt.className = 'gt-txt'; }
+    else if (resumen) { txt.textContent = resumen.texto; txt.className = 'gt-txt ' + resumen.tipo; }
+    else {
+      txt.className = 'gt-txt';
+      txt.textContent = !n ? 'No hay cambios sin guardar'
+        : plural(n) + ' con cambios sin guardar' + (otros.length ? ` (${otros.length} en ${[...new Set(otros.map(k => k.split('|')[0]))].join(', ')})` : '');
+    }
+  }
+  function pintarTarjeta(key) {
+    const card = $('card-' + key); if (!card) return;
+    card.classList.toggle('gt-sucio', !!BORR[id_(key)]);
+    card.classList.toggle('gt-error', !!ERR[id_(key)]);
+    const msg = $('msg-' + key);
+    if (msg && ERR[id_(key)]) { msg.textContent = '✗ ' + ERR[id_(key)]; msg.className = 'save-msg err'; }
+  }
+
+  // ─── Dibujo: conserva lo escrito, las tarjetas abiertas y el foco ───
+  const _renderCarga = window.renderCarga;
+  window.renderCarga = function () {
+    const grid = $('carga-grid');
+    const abiertas = [...grid.querySelectorAll('.kpi-carga-card.open')].map(c => c.id);
+    const act = document.activeElement;
+    const foco = act && act.id && grid.contains(act) ? { id: act.id, a: act.selectionStart, b: act.selectionEnd } : null;
+    _renderCarga();
+    grid.querySelectorAll('.kpi-carga-card').forEach(card => {
+      const key = card.id.slice(5), b = {};
+      Object.keys(CAMPOS).forEach(c => { const e = elem(key, c); if (e) b[c] = e.value; });
+      const a = elem(key, 'actual');
+      BASE[id_(key)] = { v: b, meta: a.dataset.meta, comp: a.dataset.comp, pct: a.dataset.pct === '1' };
+      const chip = document.createElement('span'); chip.className = 'gt-chip'; chip.textContent = 'Sin guardar';
+      card.querySelector('.kpi-carga-header > div:last-child').prepend(chip);
+      const d = BORR[id_(key)];
+      if (d) {
+        Object.keys(d).forEach(c => { if (d[c] === b[c]) { delete d[c]; return; } const e = elem(key, c); if (e) e.value = d[c]; });
+        if (!Object.keys(d).length) { delete BORR[id_(key)]; delete ERR[id_(key)]; }
+        else if ('actual' in d) previewLogro(key);
+      }
+      if (abiertas.includes(card.id)) card.classList.add('open');
+      pintarTarjeta(key);
+    });
+    if (foco && $(foco.id)) {
+      const e = $(foco.id); e.focus({ preventScroll: true });
+      try { if (foco.a !== null) e.setSelectionRange(foco.a, foco.b); } catch (x) { /* campo de fecha */ }
+    }
+    pintarBarra();
+  };
+
+  // ─── Registro de lo que se escribe ───
+  function alEscribir(ev) {
+    const card = ev.target.closest('.kpi-carga-card'); if (!card) return;
+    const key = card.id.slice(5), base = BASE[id_(key)]; if (!base) return;
+    const c = Object.keys(CAMPOS).find(x => ev.target.id === CAMPOS[x] + key); if (!c) return;
+    const d = BORR[id_(key)] || (BORR[id_(key)] = {});
+    if (ev.target.value === base.v[c]) delete d[c]; else d[c] = ev.target.value;
+    if (!Object.keys(d).length) delete BORR[id_(key)];
+    if (ERR[id_(key)]) { delete ERR[id_(key)]; $('msg-' + key).textContent = ''; }
+    ev.target.style.borderColor = '';
+    resumen = null;
+    pintarTarjeta(key); pintarBarra();
+  }
+  $('carga-grid').addEventListener('input', alEscribir);
+  $('carga-grid').addEventListener('change', alEscribir);
+
+  // ─── Validación y armado del envío (igual para uno o para todos) ───
+  function armar(key) {
+    const base = BASE[id_(key)], row = _kpiPorKey(key) || {};
+    const v = Object.assign({}, base.v, BORR[id_(key)]);
+    const raw = v.actual.trim();
+    let a = num(raw);
+    if (raw !== '' && a === null) return { error: 'El valor real debe ser un número' };
+    if (a !== null && base.pct) a = +(a / 100).toFixed(8);
+    // Objetivo no cumplido → los 4 campos del plan son obligatorios (mismo criterio que muestra la pantalla)
+    const logro = calcLogroLocal(a, base.meta, base.comp), wrap = $('plan-wrap-' + key);
+    if (wrap ? wrap.style.display !== 'none' : ('motivo' in v && logro !== null && logro < 0.9)) {
+      const faltan = PLAN.filter(c => !String(v[c] || '').trim());
+      if (faltan.length) return { error: PLAN_ERR_, faltan };
+    }
+    // Si un campo no está en pantalla, se reenvía el valor que ya tenía (no se borra)
+    const o = (c, previo) => c in v ? v[c] : (previo || '');
+    return { v, item: { key, actual_q: a === null ? '' : a, comentarios: v.comentarios, evidencia: v.evidencia,
+      motivo_no_logro: o('motivo', row['Motivo_No_Logro']), plan_causa: row['Plan_Causa'] || '',
+      plan_acciones: o('acciones', row['Plan_Acciones']), plan_responsable: o('responsable', row['Plan_Responsable']),
+      plan_fecha: o('fecha', fechaInput(row['Plan_Fecha'])) } };
+  }
+  function marcarError(k, key, texto, faltan) {
+    ERR[k] = texto;
+    if (k !== id_(key)) return;
+    const card = $('card-' + key); if (card) card.classList.add('open');
+    (faltan || []).forEach(c => { const e = elem(key, c); if (e) e.style.borderColor = 'var(--rojo)'; });
+    pintarTarjeta(key);
+  }
+  // Guardado: se descarta el borrador, salvo lo que se siguió escribiendo mientras tanto
+  function marcarGuardado(k, key, v) {
+    delete ERR[k];
+    BASE[k].v = v;
+    const d = BORR[k];
+    if (d) { Object.keys(d).forEach(c => { if (d[c] === v[c]) delete d[c]; }); if (!Object.keys(d).length) delete BORR[k]; }
+    if (k !== id_(key)) return;
+    pintarTarjeta(key);
+    const msg = $('msg-' + key); if (msg) { msg.textContent = '✓ Guardado'; msg.className = 'save-msg ok'; }
+  }
+
+  async function guardar(keys) {
+    if (!SESSION || guardando || !keys.length) return;
+    const p = pref(), listos = [];
+    let mal = 0, bien = 0;
+    resumen = null;
+    keys.forEach(key => {
+      const r = armar(key);
+      if (r.error) { mal++; marcarError(p + key, key, r.error, r.faltan); } else listos.push({ key, v: r.v, item: r.item });
+    });
+    if (listos.length) {
+      const previos = mal;
+      guardando = true;
+      listos.forEach(x => { const b = $('btn-' + x.key), m = $('msg-' + x.key); if (b) b.disabled = true; if (m) { m.textContent = 'Guardando...'; m.className = 'save-msg'; } });
+      let corte = '';
+      for (const x of listos) {
+        const k = p + x.key;
+        if (corte) { mal++; marcarError(k, x.key, 'No se envió por un problema de conexión. Volvé a intentar.'); }
+        else {
+          avance = listos.length > 1 ? `Guardando ${bien + mal - previos + 1} de ${listos.length}...` : 'Guardando...'; pintarBarra();
+          let res = null;
+          try { res = await apiPost(Object.assign({ accion: 'actualizar_kpi', usuario: SESSION.usuario, password: getPass() }, x.item)); }
+          catch (e) { corte = 'No hubo respuesta del servidor y no se pudo confirmar el guardado. Volvé a intentar.'; }
+          if (res && res.status === 'ok') { bien++; marcarGuardado(k, x.key, x.v); }
+          else { mal++; marcarError(k, x.key, corte || (res && res.mensaje) || 'Error al guardar'); }
+        }
+        const b = $('btn-' + x.key); if (b) b.disabled = false;
+        if (!SESSION) break;
+      }
+      guardando = false;
+    }
+    const tG = bien + (bien === 1 ? ' KPI guardado' : ' KPIs guardados');
+    resumen = mal ? { tipo: 'err', texto: (bien ? tG + '. ' : '') + `${plural(mal)} sin guardar: revisá lo marcado en rojo.` } : { tipo: 'ok', texto: tG };
+    pintarBarra();
+    if (mal) { const c = document.querySelector('#carga-grid .gt-error'); if (c) c.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+    if (bien) setTimeout(syncData, 1000);
+  }
+  window.guardarTodo = () => guardar(sucios());
+  window.guardarKPI = key => guardar([key]);
+
+  // ─── Avisos al salir ───
+  window.addEventListener('beforeunload', e => { if (sucios().length) { e.preventDefault(); e.returnValue = ''; } });
+  const salir = document.querySelector('.logout-btn[onclick="doLogout()"]');
+  if (salir) {
+    salir.removeAttribute('onclick');
+    salir.addEventListener('click', () => {
+      const s = sucios();
+      if (s.length) {
+        const ok = confirm(`Tenés cambios sin guardar en ${plural(s.length)}. Si cerrás sesión se pierden. ¿Cerrar sesión igual?`);
+        if (!ok) return;
+        s.forEach(k => { delete BORR[id_(k)]; delete ERR[id_(k)]; });
+      }
+      resumen = null;
+      doLogout();
+    });
+  }
+  if (SESSION && currentPage === 'carga') renderCurrentPage();
+})();
+</script>
+
 </body>
 </html>
